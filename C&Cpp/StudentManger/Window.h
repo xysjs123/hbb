@@ -26,6 +26,8 @@ class Window : public QMainWindow
         void passwordPage();
         void scorePage();
         void coursePage();
+        void analysisPage();
+        void historyPage();
         void editAccount(Account account);
         void editCourse(Course course);
         void editScore(bool edit);
@@ -33,10 +35,14 @@ class Window : public QMainWindow
         void report();
         void refresh();
         void showCode(const QString& code);
+        void showCodes(char role, const QList<qint64>& numbers, bool imported = false);
+        void saveCodes(char role, const QList<qint64>& numbers);
         void makeTable(const QStringList& headers, const QString& hint);
         void addRow(const QStringList& cells);
         void filter();
         int selected();
+        void batchDelete(StudentManger::RecordType type);
+        bool confirmStudentDeletion(const QList<qint64>& numbers);
         bool confirm(const QString& message);
         QPushButton* button(const QString& text, std::function<void()> action,
                             const QString& style = "normal");

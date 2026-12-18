@@ -6,6 +6,8 @@
 #include <cmath>
 #include <windows.h>
 #include <bcrypt.h>
+#include <wincrypt.h>
+#include <QSet>
 
 using namespace std;
 
@@ -46,6 +48,34 @@ namespace
     {
         return stored.size() == 48 && hashPassword(password, stored.left(16)) == stored;
     }
+
+    // 密码仅保存哈希。待激活的码另外用当前 Windows 用户的密钥加密，
+    // 把验证哈希作为附加熵，旧版程序重置后也不会错误展示之前的码。
+    QByteArray protectCode(QByteArray data, QByteArray hash, bool encrypt)
+    {
+        DATA_BLOB input{DWORD(data.size()),reinterpret_cast<BYTE*>(data.data())};
+        DATA_BLOB extra{DWORD(hash.size()),reinterpret_cast<BYTE*>(hash.data())};
+        DATA_BLOB output{};
+        BOOL ok = encrypt
+            ? CryptProtectData(&input,nullptr,&extra,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output)
+            : CryptUnprotectData(&input,nullptr,&extra,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&output);
+        if (!ok)
+        {
+            if (encrypt) throw QString("Windows 无法保护激活码，本次操作未完成。");
+            return {};
+        }
+        QByteArray result(reinterpret_cast<char*>(output.pbData),output.cbData);
+        SecureZeroMemory(output.pbData,output.cbData);
+        LocalFree(output.pbData);
+        return result;
+    }
+
+    struct NewCode
+    {
+        QString text = "AC" + QString::fromLatin1(randomBytes(8).toHex().toUpper());
+        QByteArray hash = hashPassword(text);
+        QByteArray encrypted = protectCode(text.toLatin1(),hash,true);
+    };
 
     QString roleText(char role)
     {
@@ -104,6 +134,8 @@ StudentManger::StudentManger(const QString& file)
             password BLOB, activation BLOB, enabled INTEGER NOT NULL DEFAULT 1,
             version INTEGER NOT NULL DEFAULT 1, UNIQUE(role,id),
             CHECK((password IS NULL) <> (activation IS NULL))))");
+        auto column = run("SELECT 1 FROM pragma_table_info('account') WHERE name='protected_code'");
+        if (!column.next()) run("ALTER TABLE account ADD COLUMN protected_code BLOB");
         run(R"(CREATE TABLE IF NOT EXISTS course(
             number INTEGER PRIMARY KEY AUTOINCREMENT,
             id TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
@@ -117,6 +149,7 @@ StudentManger::StudentManger(const QString& file)
         if (!admin.next())
             run("INSERT INTO account(role,id,name,password) VALUES('a','admin','系统管理员',?)",
                 {hashPassword("Admin@123456")});
+        setupAudit();
         run("COMMIT");
     }
     catch (...)
@@ -149,8 +182,14 @@ Account StudentManger::readAccount(const QSqlQuery& row)
 
 void StudentManger::logout()
 {
+    bool loggedIn = current != 0;
     current = 0;
     version = 0;
+    if (loggedIn)
+    {
+        logEvent("退出登录", "结束会话");
+        run("DELETE FROM session_user");
+    }
 }
 
 Account StudentManger::login(char role, QString id, const QString& password)
@@ -159,6 +198,8 @@ Account StudentManger::login(char role, QString id, const QString& password)
     auto row = run("SELECT * FROM account WHERE role=? AND id=?", {roleText(role), id.trimmed()});
     require(row.next() && row.value("enabled").toBool() && matches(password, row.value("password").toByteArray()),
             "登录失败，请检查角色、账号、密码及账号状态。");
+    run("INSERT OR REPLACE INTO session_user(slot,number) VALUES(1,?)", {row.value("number")});
+    logEvent("登录", "验证成功");
     current = row.value("number").toLongLong();
     version = row.value("version").toInt();
     return readAccount(row);
@@ -193,7 +234,7 @@ void StudentManger::registerAccount(char role, QString id, QString code, const Q
                    {roleText(role), id.trimmed()});
     require(row.next() && matches(code.trimmed().toUpper(), row.value(1).toByteArray()),
             "编号或激活码无效，请确认档案已建立且尚未激活。");
-    requireChange(run("UPDATE account SET password=?, activation=NULL WHERE number=? AND activation=? AND enabled=1",
+    requireChange(run("UPDATE account SET password=?, activation=NULL,protected_code=NULL WHERE number=? AND activation=? AND enabled=1",
                       {hashPassword(password), row.value(0), row.value(1)}));
 }
 
@@ -269,19 +310,71 @@ QString StudentManger::saveAccount(Account a)
                           {a.id, a.name, a.clas, a.number}));
         return {};
     }
-    QString code = QString::fromLatin1(randomBytes(8).toHex().toUpper());
-    run("INSERT INTO account(role,id,name,clas,activation) VALUES(?,?,?,?,?)",
-        {roleText(a.Role), a.id, a.name, a.clas, hashPassword(code)});
-    return code;
+    NewCode code;
+    run("INSERT INTO account(role,id,name,clas,activation,protected_code) VALUES(?,?,?,?,?,?)",
+        {roleText(a.Role), a.id, a.name, a.clas, code.hash, code.encrypted});
+    return code.text;
 }
 
 QString StudentManger::resetPassword(qint64 number)
 {
     target(number);
-    QString code = QString::fromLatin1(randomBytes(8).toHex().toUpper());
-    requireChange(run("UPDATE account SET password=NULL,activation=?,version=version+1 WHERE number=?",
-                      {hashPassword(code), number}));
-    return code;
+    NewCode code;
+    requireChange(run("UPDATE account SET password=NULL,activation=?,protected_code=?,version=version+1 WHERE number=?",
+                      {code.hash,code.encrypted,number}));
+    return code.text;
+}
+
+QList<Activation> StudentManger::pendingCodes(char role, const QList<qint64>& numbers)
+{
+    require(role=='s' || role=='t',"账号类型无效。");
+    check(role=='s' ? "ta" : "a");
+    QSet<qint64> selected(numbers.begin(),numbers.end());
+    QList<Activation> result;
+    auto row = run("SELECT * FROM account WHERE role=? AND password IS NULL AND enabled=1 ORDER BY id",
+                   {roleText(role)});
+    while (row.next())
+    {
+        auto account = readAccount(row);
+        if (!selected.contains(account.number)) continue;
+        QByteArray encrypted = row.value("protected_code").toByteArray();
+        QString code;
+        if (!encrypted.isEmpty())
+            code = QString::fromLatin1(protectCode(encrypted,row.value("activation").toByteArray(),false));
+        result.append({account,code});
+    }
+    return result;
+}
+
+QList<Activation> StudentManger::activationCodes(char role, const QList<qint64>& numbers)
+{
+    auto list = pendingCodes(role,numbers);
+    if (!list.isEmpty())
+        logEvent("查看激活码",QString("%1 · %2 人").arg(role=='s' ? "学生" : "老师").arg(list.size()));
+    return list;
+}
+
+int StudentManger::reissueMissing(char role, const QList<qint64>& numbers)
+{
+    run("BEGIN IMMEDIATE");
+    try
+    {
+        int count = 0;
+        for (const auto& entry : pendingCodes(role,numbers))
+        {
+            if (!entry.code.isEmpty()) continue;
+            resetPassword(entry.account.number);
+            ++count;
+        }
+        if (count) logEvent("补发激活码",QString("待激活账号 · %1 人").arg(count));
+        run("COMMIT");
+        return count;
+    }
+    catch (...)
+    {
+        db.rollback();
+        throw;
+    }
 }
 
 void StudentManger::setEnabled(qint64 number, bool enabled)
@@ -294,6 +387,62 @@ void StudentManger::deleteAccount(qint64 number)
 {
     target(number);
     requireChange(run("DELETE FROM account WHERE number=?", {number}));
+}
+
+// 管理员确认删除时只需要知道涉及的学生及记录条数。
+QList<StudentRemoval> StudentManger::previewStudentDeletion(const QList<qint64>& numbers)
+{
+    check("a");
+    require(!numbers.isEmpty(),"请先选择学生。");
+    QSet<qint64> seen;
+    QList<StudentRemoval> result;
+    for (qint64 number : numbers)
+    {
+        require(!seen.contains(number),"所选学生重复，请重新选择。");
+        seen.insert(number);
+        auto row = run("SELECT id,name,clas,(SELECT COUNT(*) FROM score WHERE student=account.number) "
+                       "FROM account WHERE number=? AND role='s'",{number});
+        require(row.next(),"学生档案已变化，请刷新后重新选择。");
+        result.append({number,row.value(0).toString(),row.value(1).toString(),
+                       row.value(2).toString(),row.value(3).toInt()});
+    }
+    return result;
+}
+
+void StudentManger::deleteStudents(const QList<StudentRemoval>& confirmed)
+{
+    run("BEGIN IMMEDIATE");
+    try
+    {
+        // 重新核对确认框显示时的身份与条数，不在等待确认期间锁住数据库。
+        QList<qint64> numbers;
+        for (const auto& item : confirmed) numbers << item.number;
+        const auto latest = previewStudentDeletion(numbers);
+        int total = 0;
+        for (int i = 0; i < latest.size(); ++i)
+        {
+            const auto& a = latest[i];
+            const auto& b = confirmed[i];
+            require(a.id==b.id && a.name==b.name && a.clas==b.clas && a.scoreCount==b.scoreCount,
+                    "学生资料或成绩数量已变化，本次未删除。请刷新后重新确认。");
+            total += a.scoreCount;
+        }
+        for (const auto& item : latest)
+        {
+            // 先删成绩，让日志触发器仍能取得学号和姓名。其他删除入口保留外键保护。
+            auto removed = run("DELETE FROM score WHERE student=?", {item.number});
+            require(removed.numRowsAffected()==item.scoreCount,"关联成绩删除不完整，已撤销本次操作。");
+            requireChange(run("DELETE FROM account WHERE number=? AND role='s'", {item.number}));
+        }
+        logEvent(latest.size()==1 ? "删除学生账号" : "批量删除学生账号",
+                 QString("学生档案及账号 %1 个，关联成绩 %2 条").arg(latest.size()).arg(total));
+        run("COMMIT");
+    }
+    catch (...)
+    {
+        db.rollback();
+        throw;
+    }
 }
 
 vector<Course> StudentManger::courses()
@@ -391,6 +540,55 @@ void StudentManger::deleteScore(qint64 student, qint64 course)
     requireChange(run("DELETE FROM score WHERE student=? AND course=?", {student, course}));
 }
 
+// 成绩用学生和课程的组合定位，其他类型只使用第一个内部编号。
+void StudentManger::deleteBatch(RecordType type, const QList<QPair<qint64,qint64>>& keys)
+{
+    require(!keys.isEmpty(),"请勾选要删除的记录。");
+    run("BEGIN IMMEDIATE");
+    int index = 0;
+    try
+    {
+        QString name;
+        for (const auto& key : keys)
+        {
+            ++index;
+            switch (type)
+            {
+                case RecordType::Student:
+                case RecordType::Teacher:
+                {
+                    bool student = type == RecordType::Student;
+                    name = student ? "学生档案" : "老师档案";
+                    require(target(key.first).Role == (student ? 's' : 't'),"档案类型不一致。");
+                    deleteAccount(key.first);
+                    break;
+                }
+                case RecordType::Course:
+                    name = "科目";
+                    deleteCourse(key.first);
+                    break;
+                case RecordType::Score:
+                    name = "成绩";
+                    deleteScore(key.first,key.second);
+                    break;
+                default: throw QString("记录类型无效。");
+            }
+        }
+        logEvent("批量删除",QString("%1 · %2 条").arg(name).arg(keys.size()));
+        run("COMMIT");
+    }
+    catch (const QString& error)
+    {
+        db.rollback();
+        throw QString("第 %1 条所选记录：%2\n本批次已全部撤销。").arg(index).arg(error);
+    }
+    catch (...)
+    {
+        db.rollback();
+        throw;
+    }
+}
+
 // CSV 仅含学号、课程号、成绩三列，三列本身都不允许逗号和换行。
 int StudentManger::importScores(const QString& file)
 {
@@ -426,6 +624,7 @@ int StudentManger::importScores(const QString& file)
             ++count;
         }
         require(input.error() == QFileDevice::NoError && count > 0, "文件读取失败或没有数据。");
+        logEvent("导入成绩", QString("CSV · 新增 %1 条").arg(count));
         run("COMMIT");
         return count;
     }

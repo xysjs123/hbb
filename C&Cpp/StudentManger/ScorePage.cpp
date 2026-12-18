@@ -141,14 +141,17 @@ void Window::exportScores()
     QTextStream out(&file);
     out.setGenerateByteOrderMark(true);
     out << "学号,课程号,成绩\n";
+    int total = 0;
     for (int i = 0; i < table->rowCount(); ++i)
     {
         if (table->isRowHidden(i)) continue;
         const auto& s = records[i];
         out << s.id << "," << s.courseId << "," << QString::number(s.score) << "\n";
+        ++total;
     }
     out.flush();
     if (out.status() != QTextStream::Ok || !file.commit()) throw QString("导出失败，请检查文件是否被占用。");
+    manager.logExport(false, total);
     QMessageBox::information(this, "已导出", "CSV 已保存。使用表格软件打开时，请将编号列设为文本。");
 }
 
@@ -210,5 +213,6 @@ void Window::report()
         doc.print(&pdf);
     }
     if (!output.commit()) throw QString("保存报表失败。");
+    manager.logExport(true, total);
     QMessageBox::information(this, "已生成", "报表已保存。");
 }
