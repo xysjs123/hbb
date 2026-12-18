@@ -3,7 +3,10 @@
 
 class Teacher
 {
-    std::string name;
-    std::string id;
-    char Role = 't';
+    public:
+        std::string name;
+        std::string id;
+        char Role = 't';
+
+        Teacher(std::string name, std::string id) : name(name), id(id) {}
 };

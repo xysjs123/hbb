@@ -9,5 +9,6 @@ class Student
         std::string clas;
         char Role = 's';
 
-        Student(std::string name std::string id,std::string clas) : name(name),id(id),clas(clas){}
+        Student(std::string name, std::string id, std::string clas)
+            : name(name), id(id), clas(clas) {}
 };

@@ -1,0 +1,11 @@
+QT += widgets sql
+CONFIG += c++17
+TEMPLATE = app
+TARGET = StudentManger
+HEADERS += Student.h Teacher.h Account.h Score.h StudentManger.h Window.h
+SOURCES += main.cpp StudentManger.cpp Window.cpp AccountPage.cpp ScorePage.cpp
+win32:LIBS += -lbcrypt
+msvc:QMAKE_CXXFLAGS += /utf-8
+win32:RC_LANG = 0x0804
+QMAKE_TARGET_PRODUCT = StudentManger
+QMAKE_TARGET_DESCRIPTION = Student Grade Manager
